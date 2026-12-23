@@ -1,0 +1,85 @@
+[package]
+name = "matrix-botfather"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.98"
+description = "A BotFather for self-hosted Matrix (Synapse + MAS): chat with it to provision and manage bot accounts via the MAS Admin API"
+license = "MIT"
+repository = "https://github.com/take-back-control/matrix-botfather"
+homepage = "https://github.com/take-back-control/matrix-botfather"
+publish = false
+
+[dependencies]
+tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "rt", "signal", "net", "time", "sync"] }
+# Minimal axum: just /health (public) + /metrics (cluster-internal). No MCP,
+# no setup flow — botfather's interface is Matrix messages, not HTTP.
+axum = "0.7"
+# Prometheus metrics, text-format only (drops the vulnerable protobuf 2.x dep).
+prometheus = { version = "0.13", default-features = false }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# OpenTelemetry export, active only when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+# Version skew is real: tracing-opentelemetry 0.33 <-> opentelemetry 0.32 —
+# do not bump independently.
+tracing-opentelemetry = "0.33"
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = "0.32.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+# rustls-only HTTP client for the MAS Admin API (create user, mint/revoke/
+# regenerate personal-sessions, deactivate) + the Synapse C-S API (avatar
+# upload, displayname). No system OpenSSL → slimmer distroless image.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+sha2 = "0.11"
+hex = "0.4"
+# HKDF for the E2EE store-cipher passphrase (salt = bot mxid, ikm = pepper).
+hkdf = "0.13"
+rand = "0.8"
+# Matrix client SDK — the bot runtime. E2EE (vodozemac olm/megolm) +
+# encrypted on-disk SQLite store (bundled so the distroless image needs no
+# libsqlite3.so), markdown for outgoing message bodies. Default features off:
+# no native TLS (rustls everywhere), no SSO/qrcode surface.
+matrix-sdk = { version = "0.20.1", default-features = false, features = [
+    "e2e-encryption",
+    "sqlite",
+    # The SDK's HTTP client is reqwest 0.13 with `rustls-no-provider`; this feature
+    # gives it a crypto provider. Without it the first `Client::build` panics and the
+    # process exits. Pinned by `the_bot_builds_against_an_https_homeserver`.
+    "rustls-aws-lc-rs",
+    "bundled-sqlite",
+    "markdown",
+] }
+
+[dev-dependencies]
+# Mock HTTP server for MAS Admin API + Synapse C-S tests. cargo test only.
+wiremock = "0.6"
+# Per-test temp dirs for the E2EE store-dir layout tests.
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+unimplemented = "warn"
+todo = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[lints.rust]
+unsafe_code = "forbid"
