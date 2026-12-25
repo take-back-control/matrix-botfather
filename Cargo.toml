@@ -1,6 +1,6 @@
 [package]
 name = "matrix-botfather"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98"
 description = "A BotFather for self-hosted Matrix (Synapse + MAS): chat with it to provision and manage bot accounts via the MAS Admin API"
