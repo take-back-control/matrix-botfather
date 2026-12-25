@@ -46,6 +46,24 @@ pub enum Command {
 }
 
 impl Command {
+    /// The command's metric label.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Help => "help",
+            Self::Start => "start",
+            Self::Cancel => "cancel",
+            Self::NewBot { .. } => "newbot",
+            Self::MyBots => "mybots",
+            Self::Token(_) => "token",
+            Self::Revoke(_) => "revoke",
+            Self::DeleteBot(_) => "deletebot",
+            Self::SetName(..) => "setname",
+            Self::SetUserpic(..) => "setuserpic",
+            Self::Usage(_) => "usage",
+            Self::Plain(_) => "text",
+        }
+    }
+
     /// Parse one message body. Leading/trailing whitespace is ignored.
     ///
     /// Commands work **with or without** a leading `/`. This matters on Matrix:
@@ -91,16 +109,17 @@ impl Command {
             }
             // A slash-prefixed unknown token is a typo'd command; a bare
             // unknown word is just text (a flow answer or chatter).
-            other if had_slash => {
-                Self::Usage(format!("Unknown command /{other}. Send help for the list."))
-            }
+            other if had_slash => Self::Usage(format!(
+                "Unknown command `/{other}`. Send `help` for the list."
+            )),
             _ => Self::Plain(body.to_owned()),
         }
     }
 }
 
 /// `/newbot` one-shot: `<Name…> [@username] [--avatar <url>]`. With no args it
-/// starts the conversational flow (all fields `None`).
+/// starts the conversational flow (all fields `None`). A username or avatar
+/// without a name, or `--avatar` without a URL, is a usage error.
 fn parse_newbot(rest: &str) -> Command {
     if rest.is_empty() {
         return Command::NewBot {
@@ -116,7 +135,10 @@ fn parse_newbot(rest: &str) -> Command {
     let mut tokens = rest.split_whitespace();
     while let Some(tok) = tokens.next() {
         if tok == "--avatar" {
-            avatar = tokens.next().map(ToOwned::to_owned);
+            let Some(url) = tokens.next() else {
+                return newbot_usage();
+            };
+            avatar = Some(url.to_owned());
         } else if let Some(u) = tok.strip_prefix('@') {
             // `@username` or `@username:server` — keep the localpart only.
             username = Some(u.split(':').next().unwrap_or(u).to_owned());
@@ -124,22 +146,24 @@ fn parse_newbot(rest: &str) -> Command {
             name_words.push(tok);
         }
     }
-    let name = if name_words.is_empty() {
-        None
-    } else {
-        Some(name_words.join(" "))
-    };
+    if name_words.is_empty() {
+        return newbot_usage();
+    }
     Command::NewBot {
-        name,
+        name: Some(name_words.join(" ")),
         username,
         avatar,
     }
 }
 
+fn newbot_usage() -> Command {
+    Command::Usage("Usage: `newbot <Name> [@username] [--avatar <https-url>]`".to_owned())
+}
+
 fn one_ref(rest: &str, make: fn(BotRef) -> Command, usage: &str) -> Command {
     if rest.is_empty() || rest.contains(char::is_whitespace) {
         Command::Usage(format!(
-            "Usage: {usage}, where <bot> is the username or Matrix ID shown by mybots"
+            "Usage: `{usage}`, where `<bot>` is the username or Matrix ID shown by `mybots`"
         ))
     } else {
         make(BotRef(normalize_ref(rest)))
@@ -151,7 +175,7 @@ fn ref_and_value(rest: &str, usage: &str, make: fn(BotRef, String) -> Command) -
     let bot = parts.next().unwrap_or("").trim();
     let value = parts.next().unwrap_or("").trim();
     if bot.is_empty() || value.is_empty() {
-        Command::Usage(format!("Usage: {usage}"))
+        Command::Usage(format!("Usage: `{usage}`"))
     } else {
         make(BotRef(normalize_ref(bot)), value.to_owned())
     }
@@ -275,6 +299,17 @@ mod tests {
                 avatar: Some("https://x/y.png".into()),
             }
         );
+    }
+
+    #[test]
+    fn newbot_oneshot_does_not_drop_arguments() {
+        for text in [
+            "newbot @foo_bot",
+            "newbot --avatar https://x/y.png",
+            "newbot Foo --avatar",
+        ] {
+            assert!(matches!(Command::parse(text), Command::Usage(_)), "{text}");
+        }
     }
 
     #[test]

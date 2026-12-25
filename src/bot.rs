@@ -27,8 +27,8 @@ use matrix_sdk::ruma::events::room::message::{
 use matrix_sdk::ruma::events::{AnyGlobalAccountDataEventContent, GlobalAccountDataEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedDeviceId, UserId};
-use matrix_sdk::store::RoomLoadSettings;
-use matrix_sdk::{Client, Room, SessionMeta};
+use matrix_sdk::store::{RoomLoadSettings, StateStoreDataKey};
+use matrix_sdk::{Client, Room, RoomState, SessionMeta};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -44,13 +44,29 @@ use crate::store::{ManagedBot, ManagedBots};
 /// Cap on a fetched `--avatar` image (8 MiB).
 const AVATAR_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// A `newbot` conversation without an answer for this long is over. Otherwise a
+/// command sent days later would be taken as the name or username.
+const FLOW_TTL_SECS: u64 = 10 * 60;
+
+/// Split the `mybots` list at this size. An event may have 65,536 bytes, and each
+/// message holds the text twice (plain and HTML), encrypted and base64-encoded.
+const MYBOTS_MAX_BYTES: usize = 10_000;
+
+/// Tries to join a room, with a wait that starts here and grows fourfold.
+const JOIN_ATTEMPTS: u32 = 5;
+const JOIN_RETRY_WAIT: Duration = Duration::from_secs(5);
+
+/// The sync loop waits for this, so it must not hang on a failing homeserver.
+const CROSS_SIGNING_TIMEOUT: Duration = Duration::from_mins(1);
+
 /// Shared runtime state handed to the event handlers via `Ctx`.
 pub struct BotState {
     cfg: Config,
     mas: MasAdminClient,
     profile: ProfileClient,
-    /// In-flight conversational flows, keyed by `room_id\0sender`.
-    flows: Mutex<HashMap<String, Flow>>,
+    /// In-flight conversational flows with the time of the last step (unix
+    /// seconds), keyed by `room_id\0sender`.
+    flows: Mutex<HashMap<String, (u64, Flow)>>,
     /// Held while a command runs.
     running_command: Mutex<()>,
 }
@@ -120,7 +136,6 @@ impl Bot {
 
         client.add_event_handler_context(state.clone());
         client.add_event_handler(on_stripped_member);
-        client.add_event_handler(on_room_message);
 
         Ok(Self {
             client: Arc::new(client),
@@ -143,15 +158,52 @@ impl Bot {
             Err(e) => warn!(error = format!("{e:#}"), "managed-bot gauge not set"),
         }
 
+        // Without a sync token the first sync returns old messages. They must not
+        // run as commands, so the message handler then waits until after it.
+        let mut handles_messages = self
+            .client
+            .state_store()
+            .get_kv_data(StateStoreDataKey::SyncToken)
+            .await
+            .context("read the sync token from the store")?
+            .is_some();
+        if handles_messages {
+            self.client.add_event_handler(on_room_message);
+        }
+        // Invites a previous run could not accept; sync does not repeat them.
+        let mut pending_invites = self.client.invited_rooms();
+
         let mut backoff = Duration::from_secs(1);
         loop {
             // Confirm connectivity with one bounded sync before reporting ready:
             // `client.sync()` below blocks for the lifetime of a healthy stream
             // and never returns to flip the gauge, so readiness must be set here.
-            match self.client.sync_once(SyncSettings::default()).await {
+            // Timeout zero: otherwise the homeserver holds the request for up to 30
+            // seconds when there is nothing new.
+            let probe = SyncSettings::default().timeout(Duration::ZERO);
+            match self.client.sync_once(probe).await {
                 Ok(_) => {
                     metrics::SYNC_UP.set(1);
                     backoff = Duration::from_secs(1);
+                    if !handles_messages {
+                        self.client.add_event_handler(on_room_message);
+                        handles_messages = true;
+                    }
+                    for room in std::mem::take(&mut pending_invites) {
+                        accept_pending_invite(&self.state, room).await;
+                    }
+                    let signed = tokio::time::timeout(
+                        CROSS_SIGNING_TIMEOUT,
+                        cross_sign_device(&self.client),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+                    if let Err(e) = signed {
+                        error!(
+                            error = format!("{e:#}"),
+                            "botfather's device is not cross-signed; some clients will not share keys with it"
+                        );
+                    }
                 }
                 Err(e) => {
                     metrics::SYNC_UP.set(0);
@@ -229,6 +281,53 @@ impl BotState {
         metrics::MANAGED_BOTS.set(i64::try_from(bots.len()).unwrap_or(i64::MAX));
         Ok(())
     }
+
+    async fn set_flow(&self, key: String, flow: Flow) {
+        self.flows.lock().await.insert(key, (now_unix(), flow));
+    }
+}
+
+/// Create botfather's cross-signing identity if it has none, and sign this device
+/// with it. Clients may refuse to share room keys with an unsigned device.
+async fn cross_sign_device(client: &Client) -> Result<()> {
+    let encryption = client.encryption();
+    let me = client.user_id().context("not signed in")?;
+    let identity = encryption
+        .request_user_identity(me)
+        .await
+        .context("query own keys")?;
+    if own_device_is_signed(client).await? {
+        return Ok(());
+    }
+    let has_private_keys = encryption
+        .cross_signing_status()
+        .await
+        .is_some_and(|s| s.is_complete());
+    // Replacing an identity needs the account owner's approval, so never do that here.
+    anyhow::ensure!(
+        identity.is_none() || has_private_keys,
+        "the account already has a cross-signing identity whose keys are not in this store"
+    );
+    // The first upload needs no further authentication.
+    encryption
+        .bootstrap_cross_signing(None)
+        .await
+        .context("upload cross-signing keys")?;
+    anyhow::ensure!(
+        own_device_is_signed(client).await?,
+        "the homeserver did not keep the signature"
+    );
+    info!("cross-signed botfather's device");
+    Ok(())
+}
+
+async fn own_device_is_signed(client: &Client) -> Result<bool> {
+    let device = client
+        .encryption()
+        .get_own_device()
+        .await
+        .context("read own device")?;
+    Ok(device.is_some_and(|d| d.is_cross_signed_by_owner()))
 }
 
 // ---------------------------------------------------------------------------
@@ -257,8 +356,35 @@ async fn on_stripped_member(
         return;
     }
     info!(inviter, room = %room.room_id(), "accepting invite from allowlisted user");
-    if let Err(e) = room.join().await {
-        warn!(error = %e, room = %room.room_id(), "failed to join invited room");
+    // In a task of its own, so a slow join does not hold up the sync.
+    tokio::spawn(join_with_retries(room, JOIN_RETRY_WAIT));
+}
+
+/// Accept an invite left over from a previous run, under the same allow-list rule.
+async fn accept_pending_invite(state: &BotState, room: Room) {
+    match room.invite_details().await {
+        Ok(invite) if state.cfg.is_allowed(invite.inviter_id.as_str()) => {
+            info!(inviter = %invite.inviter_id, room = %room.room_id(), "accepting pending invite");
+            tokio::spawn(join_with_retries(room, JOIN_RETRY_WAIT));
+        }
+        Ok(_) => {}
+        Err(e) => debug!(error = %e, room = %room.room_id(), "no pending invite"),
+    }
+}
+
+/// Sync delivers an invite only once, so a failed join must be repeated here.
+async fn join_with_retries(room: Room, mut wait: Duration) {
+    for attempt in 1..=JOIN_ATTEMPTS {
+        // Withdrawn, or joined some other way.
+        if room.state() != RoomState::Invited {
+            return;
+        }
+        let Err(e) = room.join().await else { return };
+        warn!(error = %e, room = %room.room_id(), attempt, "failed to join invited room");
+        if attempt < JOIN_ATTEMPTS {
+            tokio::time::sleep(wait).await;
+            wait *= 4;
+        }
     }
 }
 
@@ -292,7 +418,9 @@ async fn on_room_message(
     if let Err(e) = dispatch(&state, &client, &room, &sender, &body).await {
         let e = format!("{e:#}");
         error!(error = e, sender, "command handler errored");
-        let _ = reply(&room, &format!("Something went wrong: {e}")).await;
+        // Plain text: the error may quote an HTML page from a server.
+        let text = RoomMessageEventContent::text_plain(format!("Something went wrong: {e}"));
+        let _ = room.send(text).await;
     }
 }
 
@@ -310,35 +438,76 @@ async fn dispatch(
     let flow_key = format!("{}\0{sender}", room.room_id());
 
     let cmd = Command::parse(body);
-    let active_flow = state.flows.lock().await.get(&flow_key).cloned();
+    let flow = state.flows.lock().await.get(&flow_key).cloned();
+    let in_flow = flow
+        .as_ref()
+        .is_some_and(|(since, _)| now_unix().saturating_sub(*since) < FLOW_TTL_SECS);
 
     // While a conversational flow is in progress, only an explicit `cancel`
-    // interrupts it; every other message is the answer to the current step —
+    // interrupts it; every other message is the answer to the current step,
     // even if it happens to look like a command (e.g. naming a bot "token").
     // This keeps the bare-word command parsing from hijacking a flow.
-    if let Some(flow) = active_flow {
-        if matches!(cmd, Command::Cancel) {
-            state.flows.lock().await.remove(&flow_key);
-            metrics::COMMANDS_TOTAL
-                .with_label_values(&["cancel", "ok"])
-                .inc();
-            return reply(room, "Cancelled. Send `newbot` to start again.").await;
+    let (name, result) = match flow {
+        Some((_, flow)) if in_flow && !matches!(cmd, Command::Cancel) => (
+            "newbot",
+            advance_flow(state, client, room, sender, &flow_key, flow, body.trim()).await,
+        ),
+        flow => {
+            if flow.is_some() {
+                state.flows.lock().await.remove(&flow_key);
+            }
+            let name = cmd.name();
+            let result = match cmd {
+                Command::Cancel if in_flow => {
+                    reply(room, "Cancelled. Send `newbot` to start again.").await
+                }
+                Command::Plain(_) if flow.is_some() => {
+                    reply(
+                        room,
+                        "That `newbot` conversation has expired. Send `newbot` to start again.",
+                    )
+                    .await
+                }
+                cmd => run_command(state, client, room, sender, flow_key, cmd).await,
+            };
+            if in_flow && result.is_ok() {
+                metrics::COMMANDS_TOTAL
+                    .with_label_values(&["cancel", "ok"])
+                    .inc();
+            }
+            (name, result)
         }
-        return advance_flow(state, client, room, sender, &flow_key, flow, body.trim()).await;
+    };
+    if result.is_err() {
+        metrics::COMMANDS_TOTAL
+            .with_label_values(&[name, "error"])
+            .inc();
     }
+    result
+}
 
+async fn run_command(
+    state: &BotState,
+    client: &Client,
+    room: &Room,
+    sender: &str,
+    flow_key: String,
+    cmd: Command,
+) -> Result<()> {
     match cmd {
         Command::Start => {
+            reply(room, START_TEXT).await?;
             metrics::COMMANDS_TOTAL
                 .with_label_values(&["start", "ok"])
                 .inc();
-            reply(room, START_TEXT).await
+            Ok(())
         }
         Command::Help => {
+            reply(room, HELP_TEXT).await?;
             metrics::COMMANDS_TOTAL
                 .with_label_values(&["help", "ok"])
                 .inc();
-            reply(room, HELP_TEXT).await
+            Ok(())
         }
         Command::Cancel => reply(room, "Nothing to cancel.").await,
         Command::MyBots => cmd_mybots(state, client, room).await,
@@ -357,11 +526,7 @@ async fn dispatch(
                     .map(drop)
             } else {
                 // Begin the conversational flow.
-                state
-                    .flows
-                    .lock()
-                    .await
-                    .insert(flow_key, Flow::AwaitingName);
+                state.set_flow(flow_key, Flow::AwaitingName).await;
                 reply(
                     room,
                     "Alright, a new bot. How are we going to call it? Please choose a name for your bot.",
@@ -375,10 +540,11 @@ async fn dispatch(
         Command::SetName(r, name) => cmd_setname(state, client, room, sender, &r, &name).await,
         Command::SetUserpic(r, url) => cmd_setuserpic(state, client, room, sender, &r, &url).await,
         Command::Usage(hint) => {
+            reply(room, &hint).await?;
             metrics::COMMANDS_TOTAL
                 .with_label_values(&["usage", "usage"])
                 .inc();
-            reply(room, &hint).await
+            Ok(())
         }
         Command::Plain(_) => {
             // Not in a flow and not a command — ignore quietly.
@@ -403,10 +569,8 @@ async fn advance_flow(
                 return reply(room, "Please send a non-empty name.").await;
             }
             state
-                .flows
-                .lock()
-                .await
-                .insert(flow_key.to_owned(), Flow::AwaitingUsername { name });
+                .set_flow(flow_key.to_owned(), Flow::AwaitingUsername { name })
+                .await;
             reply(
                 room,
                 "Good. Now let's choose a username for your bot. It must end in `bot`. \
@@ -423,6 +587,14 @@ async fn advance_flow(
                 )
                 .await;
             }
+            // A used username cannot be freed, so do not spend one on `help`.
+            if !matches!(Command::parse(text), Command::Plain(_)) {
+                return reply(
+                    room,
+                    "That looks like a command. Send a username for the bot, or `cancel` to stop.",
+                )
+                .await;
+            }
             state.flows.lock().await.remove(flow_key);
             if !can_deliver_token(room, sender).await? {
                 return Ok(());
@@ -430,10 +602,8 @@ async fn advance_flow(
             let username = Some(text.trim().to_owned());
             if !cmd_create(state, client, room, sender, &name, username, None).await? {
                 state
-                    .flows
-                    .lock()
-                    .await
-                    .insert(flow_key.to_owned(), Flow::AwaitingUsername { name });
+                    .set_flow(flow_key.to_owned(), Flow::AwaitingUsername { name })
+                    .await;
                 reply(room, "Send another username, or `cancel` to stop.").await?;
             }
             Ok(())
@@ -456,28 +626,28 @@ async fn cmd_create(
     avatar: Option<String>,
 ) -> Result<bool> {
     let Some(localpart) = normalize_localpart(username.as_deref().unwrap_or(name)) else {
-        metrics::COMMANDS_TOTAL
-            .with_label_values(&["newbot", "usage"])
-            .inc();
         reply(
             room,
             "That username isn't usable. Try letters and digits, e.g. `tetris_bot`.",
         )
         .await?;
+        metrics::COMMANDS_TOTAL
+            .with_label_values(&["newbot", "usage"])
+            .inc();
         return Ok(false);
     };
     let mxid = format!("@{localpart}:{}", state.cfg.server_name);
 
     // Collision check via the verified by-username lookup.
     if state.mas.find_user_by_username(&localpart).await?.is_some() {
-        metrics::COMMANDS_TOTAL
-            .with_label_values(&["newbot", "denied"])
-            .inc();
         reply(
             room,
             &format!("Sorry, `{localpart}` is already taken. Try another name."),
         )
         .await?;
+        metrics::COMMANDS_TOTAL
+            .with_label_values(&["newbot", "denied"])
+            .inc();
         return Ok(false);
     }
 
@@ -540,9 +710,6 @@ async fn cmd_create(
         return Err(e.context(username_used_up));
     }
 
-    metrics::COMMANDS_TOTAL
-        .with_label_values(&["newbot", "ok"])
-        .inc();
     info!(mxid, created_by = sender, "provisioned new bot");
 
     // Return the token — but only into an encrypted room.
@@ -553,6 +720,9 @@ async fn cmd_create(
         minted.access_token
     );
     send_sensitive(room, sender, &msg).await?;
+    metrics::COMMANDS_TOTAL
+        .with_label_values(&["newbot", "ok"])
+        .inc();
     Ok(true)
 }
 
@@ -571,7 +741,11 @@ async fn set_new_bot_profile(
             error = format!("{e:#}"),
             mxid, "failed to set new bot display name"
         );
-        let _ = write!(problems, "\n\nI could not set the display name: {e:#}");
+        let _ = write!(
+            problems,
+            "\n\nI could not set the display name: {}",
+            code(&format!("{e:#}"))
+        );
     }
     if let Some(url) = avatar {
         let result = match state.profile.fetch_image(url, AVATAR_MAX_BYTES).await {
@@ -588,7 +762,11 @@ async fn set_new_bot_profile(
                 error = format!("{e:#}"),
                 mxid, "failed to set new bot avatar"
             );
-            let _ = write!(problems, "\n\nI could not set the avatar: {e:#}");
+            let _ = write!(
+                problems,
+                "\n\nI could not set the avatar: {}",
+                code(&format!("{e:#}"))
+            );
         }
     }
     problems
@@ -596,28 +774,42 @@ async fn set_new_bot_profile(
 
 async fn cmd_mybots(state: &BotState, client: &Client, room: &Room) -> Result<()> {
     let bots = state.load_bots(client).await?;
-    metrics::COMMANDS_TOTAL
-        .with_label_values(&["mybots", "ok"])
-        .inc();
     if bots.is_empty() {
-        return reply(
+        reply(
             room,
             "I don't manage any bots yet. Send `newbot` to create one.",
         )
-        .await;
+        .await?;
+    } else {
+        for text in mybots_messages(&bots) {
+            reply(room, &text).await?;
+        }
     }
-    let mut lines = String::from("Here are the bots I manage:\n");
+    metrics::COMMANDS_TOTAL
+        .with_label_values(&["mybots", "ok"])
+        .inc();
+    Ok(())
+}
+
+/// The list as one or more messages, each small enough for one event.
+fn mybots_messages(bots: &ManagedBots) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut text = String::from("Here are the bots I manage:\n");
     for b in &bots.bots {
-        let _ = write!(
-            lines,
+        let line = format!(
             "\n• **{}** — {} (`{}`)",
             b.display_name, b.mxid, b.localpart
         );
+        if text.len() + line.len() > MYBOTS_MAX_BYTES {
+            messages.push(std::mem::take(&mut text));
+        }
+        text.push_str(&line);
     }
-    lines.push_str(
+    text.push_str(
         "\n\nManage a bot with `setname`, `setuserpic`, `token`, `revoke` or `deletebot`.",
     );
-    reply(room, &lines).await
+    messages.push(text);
+    messages
 }
 
 async fn cmd_token(
@@ -636,19 +828,17 @@ async fn cmd_token(
     };
     // Telegram /token re-displays; MAS only returns a token once, so we mint a
     // fresh one (= rotate). Update the stored session id.
-    let new_token = state.mas.regenerate_token(&bot.session_id).await?;
-    metrics::PROVISION_TOTAL
-        .with_label_values(&["token", "ok"])
-        .inc();
-    metrics::COMMANDS_TOTAL
-        .with_label_values(&["token", "ok"])
-        .inc();
+    let new_token = count_provision("token", state.mas.regenerate_token(&bot.session_id).await)?;
     let msg = format!(
         "Here is a fresh token for {} (the previous one is now invalid):\n\n`{new_token}`\n\n\
          Keep it secure.",
         bot.mxid
     );
-    send_sensitive(room, sender, &msg).await
+    send_sensitive(room, sender, &msg).await?;
+    metrics::COMMANDS_TOTAL
+        .with_label_values(&["token", "ok"])
+        .inc();
+    Ok(())
 }
 
 async fn cmd_revoke(
@@ -665,18 +855,16 @@ async fn cmd_revoke(
     let Some(bot) = resolve_or_reply(room, sender, "revoke", &bots, r).await? else {
         return Ok(());
     };
-    let new_token = state.mas.regenerate_token(&bot.session_id).await?;
-    metrics::PROVISION_TOTAL
-        .with_label_values(&["revoke", "ok"])
-        .inc();
-    metrics::COMMANDS_TOTAL
-        .with_label_values(&["revoke", "ok"])
-        .inc();
+    let new_token = count_provision("revoke", state.mas.regenerate_token(&bot.session_id).await)?;
     let msg = format!(
         "Revoked the old token for {} and issued a new one:\n\n`{new_token}`\n\nKeep it secure.",
         bot.mxid
     );
-    send_sensitive(room, sender, &msg).await
+    send_sensitive(room, sender, &msg).await?;
+    metrics::COMMANDS_TOTAL
+        .with_label_values(&["revoke", "ok"])
+        .inc();
+    Ok(())
 }
 
 async fn cmd_delete(
@@ -695,15 +883,9 @@ async fn cmd_delete(
     };
     // Revoke the token then deactivate the account.
     revoke_or_warn(state, &bot.session_id).await;
-    state.mas.deactivate_user(&bot.user_id).await?;
+    count_provision("delete", state.mas.deactivate_user(&bot.user_id).await)?;
     bots.remove(&bot.localpart);
     state.save_bots(client, &bots).await?;
-    metrics::PROVISION_TOTAL
-        .with_label_values(&["delete", "ok"])
-        .inc();
-    metrics::COMMANDS_TOTAL
-        .with_label_values(&["deletebot", "ok"])
-        .inc();
     reply(
         room,
         &format!(
@@ -711,7 +893,11 @@ async fn cmd_delete(
             bot.mxid
         ),
     )
-    .await
+    .await?;
+    metrics::COMMANDS_TOTAL
+        .with_label_values(&["deletebot", "ok"])
+        .inc();
+    Ok(())
 }
 
 async fn cmd_setname(
@@ -740,14 +926,15 @@ async fn cmd_setname(
         name.clone_into(&mut b.display_name);
     }
     state.save_bots(client, &bots).await?;
-    metrics::COMMANDS_TOTAL
-        .with_label_values(&["setname", "ok"])
-        .inc();
     reply(
         room,
         &format!("Done. {} is now known as **{name}**.", bot.mxid),
     )
-    .await
+    .await?;
+    metrics::COMMANDS_TOTAL
+        .with_label_values(&["setname", "ok"])
+        .inc();
+    Ok(())
 }
 
 async fn cmd_setuserpic(
@@ -773,14 +960,15 @@ async fn cmd_setuserpic(
         .await;
     revoke_or_warn(state, &temp.session_id).await;
     result?;
-    metrics::COMMANDS_TOTAL
-        .with_label_values(&["setuserpic", "ok"])
-        .inc();
     reply(
         room,
         &format!("Done. Updated the profile photo for {}.", bot.mxid),
     )
-    .await
+    .await?;
+    metrics::COMMANDS_TOTAL
+        .with_label_values(&["setuserpic", "ok"])
+        .inc();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -798,6 +986,15 @@ async fn mint_temporary_token(state: &BotState, bot: &ManagedBot) -> Result<Mint
             &state.cfg.bot_token_scope,
         )
         .await
+}
+
+/// Count a MAS operation as ok or error, and pass its result on.
+fn count_provision<T>(op: &str, result: Result<T>) -> Result<T> {
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    metrics::PROVISION_TOTAL
+        .with_label_values(&[op, outcome])
+        .inc();
+    result
 }
 
 async fn revoke_or_warn(state: &BotState, session_id: &str) {
@@ -843,7 +1040,13 @@ async fn resolve_or_reply<'a>(
     Ok(bot)
 }
 
-/// Send a plain reply.
+/// Upstream text as Markdown code, so clients show it instead of rendering it.
+fn code(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("`{}`", line.replace('`', "'"))
+}
+
+/// Send a Markdown reply. HTML in `text` is passed on as markup.
 async fn reply(room: &Room, text: &str) -> Result<()> {
     room.send(RoomMessageEventContent::text_markdown(text))
         .await
@@ -961,14 +1164,14 @@ const HELP_TEXT: &str = "I can help you create and manage Matrix bots. Commands 
 `cancel` — cancel the current operation";
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::config::{AdminCredentials, BotSession, DEFAULT_BOT_TOKEN_SCOPE, StoreConfig};
 
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path, path_regex};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     const ALICE: &str = "@alice:example.org";
     const ACCOUNT_DATA: &str =
@@ -1055,6 +1258,30 @@ mod tests {
         (bot, room)
     }
 
+    fn digestbot() -> Value {
+        json!({
+            "localpart": "digestbot", "mxid": "@digestbot:example.org", "display_name": "Digest",
+            "user_id": "U1", "session_id": "S1", "created_by": ALICE, "created_at_unix": 0
+        })
+    }
+
+    /// Accept replies in `bot_in_a_room`'s room, without encryption.
+    async fn mount_unencrypted_replies(server: &MockServer) {
+        mount(
+            server,
+            "GET",
+            "/_matrix/client/v3/rooms/!room:example.org/state/m.room.encryption/",
+            404,
+            json!({ "errcode": "M_NOT_FOUND", "error": "not encrypted" }),
+        )
+        .await;
+        Mock::given(method("PUT"))
+            .and(path_regex("/send/m.room.message/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$1" })))
+            .mount(server)
+            .await;
+    }
+
     /// `METHOD /path` of every request that changes an account, a session or the registry.
     async fn changes(server: &MockServer) -> Vec<String> {
         server
@@ -1104,16 +1331,12 @@ mod tests {
     async fn setname_uses_a_temporary_session_and_always_revokes_it() {
         let (server, store) = (MockServer::start().await, tempfile::tempdir().unwrap());
         let (bot, room) = bot_in_a_room(&server, &store).await;
-        let digest = json!({
-            "localpart": "digestbot", "mxid": "@digestbot:example.org", "display_name": "Digest",
-            "user_id": "U1", "session_id": "S1", "created_by": ALICE, "created_at_unix": 0
-        });
         mount(
             &server,
             "GET",
             ACCOUNT_DATA,
             200,
-            json!({ "bots": [digest] }),
+            json!({ "bots": [digestbot()] }),
         )
         .await;
         mount(
@@ -1266,8 +1489,8 @@ mod tests {
         let avatar = Some("http://example.org/a.png");
         let problems = set_new_bot_profile(&bot.state, "mpt_new", mxid, "Foo", avatar).await;
 
-        assert!(problems.contains("I could not set the display name: set displayname failed"));
-        assert!(problems.contains("I could not set the avatar: avatar URL must be https://"));
+        assert!(problems.contains("I could not set the display name: `set displayname failed"));
+        assert!(problems.contains("I could not set the avatar: `avatar URL must be https://"));
     }
 
     #[tokio::test]
@@ -1322,6 +1545,338 @@ mod tests {
                 .any(|r| r.url.path().contains("/send/m.room.message/")),
             "the command was cut off before its reply"
         );
+    }
+
+    #[test]
+    fn a_long_bot_list_is_split_into_events_that_fit() {
+        let mut bots = ManagedBots::default();
+        for i in 0..1000 {
+            bots.upsert(ManagedBot {
+                localpart: format!("weeklydigest{i}bot"),
+                mxid: format!("@weeklydigest{i}bot:matrix.example.org"),
+                display_name: format!("Weekly Digest {i}"),
+                user_id: String::new(),
+                session_id: String::new(),
+                created_by: String::new(),
+                created_at_unix: 0,
+            });
+        }
+
+        let messages = mybots_messages(&bots);
+
+        assert_eq!(messages.concat().matches('•').count(), 1000);
+        for text in messages {
+            let event = json!(RoomMessageEventContent::text_markdown(text)).to_string();
+            // Base64 adds a third, and the event needs room for its other fields.
+            assert!(event.len() < 45_000, "{} bytes", event.len());
+        }
+    }
+
+    #[test]
+    fn upstream_errors_and_usage_hints_are_shown_as_text() {
+        let Command::Usage(token) = Command::parse("token") else {
+            panic!("expected a usage hint");
+        };
+        let Command::Usage(setname) = Command::parse("setname") else {
+            panic!("expected a usage hint");
+        };
+        let page = code("<html>\n\n<b>`502`</b>");
+        for text in [token, setname, page] {
+            let html = json!(RoomMessageEventContent::text_markdown(text))["formatted_body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for tag in ["<bot>", "<new name>", "<html>", "<b>"] {
+                assert!(!html.contains(tag), "{html}");
+            }
+            assert!(html.contains("&lt;"), "{html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_is_counted() {
+        let (server, store) = (MockServer::start().await, tempfile::tempdir().unwrap());
+        let (bot, room) = bot_in_a_room(&server, &store).await;
+        mount(
+            &server,
+            "GET",
+            ACCOUNT_DATA,
+            200,
+            json!({ "bots": [digestbot()] }),
+        )
+        .await;
+
+        // MAS answers the deactivation with 404. No other test runs `deletebot`.
+        dispatch(&bot.state, &bot.client, &room, ALICE, "deletebot digestbot")
+            .await
+            .unwrap_err();
+
+        let commands = metrics::COMMANDS_TOTAL.with_label_values(&["deletebot", "error"]);
+        let provisions = metrics::PROVISION_TOTAL.with_label_values(&["delete", "error"]);
+        assert_eq!((commands.get(), provisions.get()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_mistaken_newbot_answer_creates_nothing() {
+        let (server, store) = (MockServer::start().await, tempfile::tempdir().unwrap());
+        let (bot, room) = bot_in_a_room(&server, &store).await;
+        mount_unencrypted_replies(&server).await;
+        let key = format!("{}\0{ALICE}", room.room_id());
+        let flow = || Flow::AwaitingUsername {
+            name: "Foo".to_owned(),
+        };
+
+        // A command word is not a username, and the conversation goes on.
+        bot.state.set_flow(key.clone(), flow()).await;
+        dispatch(&bot.state, &bot.client, &room, ALICE, "help")
+            .await
+            .unwrap();
+        assert!(bot.state.flows.lock().await.contains_key(&key));
+
+        // Long after the last answer, neither text nor a command continues it.
+        for text in ["foo", "help"] {
+            bot.state
+                .flows
+                .lock()
+                .await
+                .insert(key.clone(), (0, flow()));
+            dispatch(&bot.state, &bot.client, &room, ALICE, text)
+                .await
+                .unwrap();
+            assert!(!bot.state.flows.lock().await.contains_key(&key));
+        }
+        assert_eq!(changes(&server).await, Vec::<String>::new());
+    }
+
+    /// Run the bot until `done` holds for the requests the server received.
+    async fn run_until(bot: &Bot, server: &MockServer, done: fn(&[Request]) -> bool) {
+        let wait = async {
+            while !done(&server.received_requests().await.unwrap()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = bot.run() => result.unwrap(),
+            result = tokio::time::timeout(Duration::from_mins(1), wait) => result.unwrap(),
+        }
+    }
+
+    fn syncs(requests: &[Request]) -> Vec<String> {
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/_matrix/client/v3/sync")
+            .map(|r| {
+                let timeout = r.url.query_pairs().find(|(k, _)| k == "timeout");
+                timeout.map_or_else(String::new, |(_, v)| v.into_owned())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_empty_store_does_not_replay_old_commands() {
+        let (server, store) = (MockServer::start().await, tempfile::tempdir().unwrap());
+        mount(
+            &server,
+            "GET",
+            "/_matrix/client/versions",
+            200,
+            json!({ "versions": ["v1.11"] }),
+        )
+        .await;
+        mount(&server, "GET", ACCOUNT_DATA, 200, json!({ "bots": [] })).await;
+        mount_unencrypted_replies(&server).await;
+        let sync = |id: &str| {
+            json!({
+                "next_batch": id,
+                "rooms": { "join": { "!room:example.org": { "timeline": { "events": [{
+                    "type": "m.room.message", "sender": ALICE, "event_id": format!("${id}"),
+                    "origin_server_ts": 0, "content": { "msgtype": "m.text", "body": "help" }
+                }] } } } }
+            })
+        };
+        Mock::given(path("/_matrix/client/v3/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sync("old")))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/_matrix/client/v3/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sync("new")))
+            .up_to_n_times(1)
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            "GET",
+            "/_matrix/client/v3/sync",
+            200,
+            json!({ "next_batch": "s3" }),
+        )
+        .await;
+
+        let bot = Bot::build(config(server.uri(), server.uri(), &store))
+            .await
+            .unwrap();
+        run_until(&bot, &server, |requests| syncs(requests).len() > 2).await;
+
+        let requests = server.received_requests().await.unwrap();
+        let replies = requests
+            .iter()
+            .filter(|r| r.url.path().contains("/send/m.room.message/"))
+            .count();
+        assert_eq!(replies, 1, "only the new message is answered");
+        // The readiness probe does not long-poll; the sync loop does.
+        assert_eq!(syncs(&requests)[..2], ["0", "30000"]);
+    }
+
+    fn joins(requests: &[Request]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .filter(|p| p.contains("/join"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_join_is_retried_also_after_a_restart() {
+        let (server, store) = (MockServer::start().await, tempfile::tempdir().unwrap());
+        let (bot, _room) = bot_in_a_room(&server, &store).await;
+        let invite = |inviter: &str| {
+            json!({ "invite_state": { "events": [{
+                "type": "m.room.member", "state_key": "@botfather:example.org",
+                "sender": inviter, "content": { "membership": "invite" }
+            }] } })
+        };
+        Mock::given(path("/_matrix/client/v3/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "next_batch": "s2",
+                "rooms": { "invite": {
+                    "!dm:example.org": invite(ALICE),
+                    "!other:example.org": invite("@mallory:example.org")
+                } }
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        // Nothing answers the join, so every try fails.
+        bot.client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = bot
+            .client
+            .invited_rooms()
+            .into_iter()
+            .find(|r| r.room_id() == "!dm:example.org")
+            .unwrap();
+        join_with_retries(room, Duration::from_millis(1)).await;
+        let tried = joins(&server.received_requests().await.unwrap());
+        assert!(tried.len() >= JOIN_ATTEMPTS as usize, "{tried:?}");
+
+        // The next start tries again, without a new invite from sync.
+        server.reset().await;
+        mount(
+            &server,
+            "GET",
+            "/_matrix/client/versions",
+            200,
+            json!({ "versions": ["v1.11"] }),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            "/_matrix/client/v3/sync",
+            200,
+            json!({ "next_batch": "s3" }),
+        )
+        .await;
+        drop(bot);
+        let bot = Bot::build(config(server.uri(), server.uri(), &store))
+            .await
+            .unwrap();
+        run_until(&bot, &server, |requests| !joins(requests).is_empty()).await;
+        let joined = joins(&server.received_requests().await.unwrap());
+        assert!(
+            joined
+                .iter()
+                .all(|p| p.contains("dm:example.org") || p.contains("dm%3Aexample.org")),
+            "{joined:?}"
+        );
+    }
+
+    /// The key endpoints of a homeserver: keeps what is uploaded and returns it.
+    #[derive(Clone, Default)]
+    struct KeyServer(Arc<std::sync::Mutex<Value>>);
+
+    impl wiremock::Respond for KeyServer {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            const ME: &str = "@botfather:example.org";
+            let body: Value = request.body_json().unwrap();
+            let mut keys = self.0.lock().unwrap();
+            let endpoint = request.url.path().rsplit("/keys/").next().unwrap();
+            let response = match endpoint {
+                "upload" => {
+                    if body["device_keys"].is_object() {
+                        keys["device_keys"][ME]["BOTFATHER1"] = body["device_keys"].clone();
+                    }
+                    json!({ "one_time_key_counts": { "signed_curve25519": 50 } })
+                }
+                "device_signing/upload" => {
+                    for part in ["master", "self_signing", "user_signing"] {
+                        keys[format!("{part}_keys")][ME] = body[format!("{part}_key")].clone();
+                    }
+                    json!({})
+                }
+                "signatures/upload" => {
+                    let signed = &body[ME]["BOTFATHER1"]["signatures"][ME];
+                    for (key, signature) in signed.as_object().unwrap() {
+                        keys["device_keys"][ME]["BOTFATHER1"]["signatures"][ME][key] =
+                            signature.clone();
+                    }
+                    json!({ "failures": {} })
+                }
+                "query" if keys.is_null() => json!({ "device_keys": {} }),
+                "query" => keys.clone(),
+                other => panic!("unexpected key request {other}"),
+            };
+            drop(keys);
+            ResponseTemplate::new(200).set_body_json(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_device_is_cross_signed_but_a_foreign_identity_is_never_replaced() {
+        let (server, store) = (MockServer::start().await, tempfile::tempdir().unwrap());
+        let key_server = KeyServer::default();
+        Mock::given(method("POST"))
+            .and(path_regex("^/_matrix/client/v3/keys/"))
+            .respond_with(key_server.clone())
+            .mount(&server)
+            .await;
+        let (bot, _room) = bot_in_a_room(&server, &store).await;
+        assert!(!own_device_is_signed(&bot.client).await.unwrap());
+
+        cross_sign_device(&bot.client).await.unwrap();
+        assert!(own_device_is_signed(&bot.client).await.unwrap());
+        let master = key_server.0.lock().unwrap()["master_keys"].clone();
+        assert!(master.is_object());
+
+        // A signature the homeserver lost is uploaded again, with the same identity.
+        key_server.0.lock().unwrap()["device_keys"]["@botfather:example.org"]["BOTFATHER1"]["signatures"]
+            ["@botfather:example.org"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| key == "ed25519:BOTFATHER1");
+        cross_sign_device(&bot.client).await.unwrap();
+        assert!(own_device_is_signed(&bot.client).await.unwrap());
+
+        // An empty store does not hold the identity's private keys.
+        let other_store = tempfile::tempdir().unwrap();
+        let (other, _room) = bot_in_a_room(&server, &other_store).await;
+        let error = cross_sign_device(&other.client).await.unwrap_err();
+        assert!(error.to_string().contains("already has"), "{error:#}");
+        assert_eq!(key_server.0.lock().unwrap()["master_keys"], master);
     }
 
     /// The whole startup path against an `https` homeserver. Needs no network: it

@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- botfather cross-signs its own device. Clients that share keys only with cross-signed devices could not use it.
+
+### Changed
+
+- A `newbot` conversation ends after 10 minutes without an answer. A command sent days later used to be taken as the bot's name or username.
+- `newbot` with a username or avatar but no name, or with `--avatar` but no URL, replies with the usage. It used to drop those arguments.
+
+### Fixed
+
+- The README commands that create botfather's account use the arguments `mas-cli` accepts, and say where `BOTFATHER_DEVICE_ID` comes from.
+- Usage hints show `<bot>` and the other placeholders. Clients used to remove them as unknown HTML tags.
+- An HTML error page from a server is shown as text in a reply.
+- `/health` no longer reports 503 for up to 30 seconds after a restart or a sync error when there are no new messages.
+- With an empty store, botfather no longer runs old commands from the room history again.
+- A failed join is tried again, also after a restart. The invite used to stay unanswered.
+- The `newbot` conversation does not accept a command such as `help` as a username.
+- Failed commands count as `error` in `botfather_commands_total`, and failed token, revoke and delete operations in `botfather_provision_total`.
+- `mybots` splits a long list into several messages. A list of a few hundred bots was too large to send.
+
 ## [0.2.0] - 2026-12-23
 
 ### Before you upgrade

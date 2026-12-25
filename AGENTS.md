@@ -38,6 +38,16 @@ stops at the first failure, so an OSV failure hides what `deny` would have said.
 Dropping `Bot::run` cuts off the running command, for example between creating an
 account and saving it. Shutdown therefore waits for `Bot::finish_command` first.
 
+### The first sync of an empty store returns old messages
+
+Without a sync token the homeserver sends recent history, and event handlers run
+for it. `Bot::run` therefore adds the message handler only after that sync.
+
+### Replies are Markdown, and Markdown passes HTML through
+
+Put `<placeholders>` in backticks, and text from a server in `code()` or a plain
+text message. Clients remove unknown tags.
+
 ### matrix-sdk 0.20
 
 - Keep the `rustls-aws-lc-rs` feature. The SDK uses reqwest without a crypto

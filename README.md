@@ -19,7 +19,7 @@ prefix, so type commands without it.
 | `help`, `start` | read | Show the command list or a greeting. |
 | `cancel` | read | Abort the current `newbot` conversation. |
 | `mybots` (`list`) | read | List the bots botfather created and still tracks. |
-| `newbot` (`create`) | write · additive | Create a bot. With no arguments it asks for a name, then a username. One-shot form: `newbot <Name> [@username] [--avatar <https-url>]`. Usernames must end in `bot`; `bot` is appended if missing. Replies with the new access token. |
+| `newbot` (`create`) | write · additive | Create a bot. With no arguments it asks for a name, then a username; the conversation ends after 10 minutes without an answer. One-shot form: `newbot <Name> [@username] [--avatar <https-url>]`. Usernames must end in `bot`; `bot` is appended if missing. Replies with the new access token. |
 | `token <bot>` | write · destructive | Mint a fresh access token for a bot. The previous token stops working: MAS shows a token only once, so an old one cannot be shown again. |
 | `revoke <bot>` (`rotate`) | write · destructive | Revoke the bot's current token and return a new one. |
 | `deletebot <bot>` (`delete`) | write · destructive | Revoke the bot's token and deactivate its account. It acts at once; there is no confirmation step. |
@@ -61,9 +61,12 @@ Before the first start:
 2. Create botfather's own account and access token with `mas-cli`:
 
    ```sh
-   mas-cli manage register-user --username botfather --display-name "BotFather" --yes
-   mas-cli manage issue-compatibility-token botfather
+   mas-cli manage register-user --yes --display-name "BotFather" botfather
+   mas-cli manage issue-compatibility-token botfather BOTFATHER1
    ```
+
+   The second command prints the value for `BOTFATHER_ACCESS_TOKEN`. Its last
+   argument is a device ID of your choice, the value for `BOTFATHER_DEVICE_ID`.
 
 3. Set the variables below, start the container, then invite botfather to an
    encrypted direct message from an allow-listed account.
@@ -88,6 +91,12 @@ under `BOTFATHER_STORE_DIR`; the store passphrase is derived with HKDF-SHA256
 from `BOTFATHER_STORE_PEPPER`. The list of managed bots (Matrix IDs, MAS user
 and session IDs, who created them, when) is kept in global account data on
 botfather's own account. Bot tokens are never stored.
+
+botfather cross-signs its own device, because clients can refuse to share keys
+with unsigned devices. It creates the cross-signing identity on the first start
+and keeps the keys only in its store. If the account already has an identity from
+elsewhere, for example after the store was lost, botfather does not replace it
+and logs an error.
 
 ## Configuration
 
