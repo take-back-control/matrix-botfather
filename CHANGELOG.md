@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The server is compiled for speed instead of size, so requests need less computing time and the program is larger.
 - A `newbot` conversation ends after 10 minutes without an answer. A command sent days later used to be taken as the bot's name or username.
 - `newbot` with a username or avatar but no name, or with `--avatar` but no URL, replies with the usage. It used to drop those arguments.
 
