@@ -96,6 +96,18 @@ fn check_config() -> Result<()> {
             "BOTFATHER_ALLOWLIST: {id} is not a full Matrix ID such as @alice:example.org"
         );
     }
+    matrix_sdk::ruma::UserId::parse(&cfg.session.mxid)
+        .with_context(|| format!("BOTFATHER_MXID: {} is not a Matrix ID", cfg.session.mxid))?;
+    for (key, url) in [
+        ("BOTFATHER_HOMESERVER_URL", &cfg.homeserver_url),
+        ("BOTFATHER_MAS_ISSUER", &cfg.mas_issuer),
+    ] {
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("{key} is not a URL"))?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+            "{key} must be an http(s) URL"
+        );
+    }
     println!("Settings are valid.");
     println!("Bot:         {}", cfg.session.mxid);
     println!("Homeserver:  {}", cfg.homeserver_url);
