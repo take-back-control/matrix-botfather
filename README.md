@@ -122,6 +122,12 @@ and logs an error.
 | `RUST_LOG` | no | `info` | Log filter. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | — | Enables OpenTelemetry trace export over OTLP/gRPC. Only `http://` endpoints are supported. Traces cover the Matrix SDK, not single commands. |
 
+To check your settings without starting the bot:
+
+```sh
+docker run --rm --env-file .env ghcr.io/take-back-control/matrix-botfather:latest --check-config
+```
+
 ## Security
 
 - **Who it obeys:** only the Matrix IDs in `BOTFATHER_ALLOWLIST`, matched

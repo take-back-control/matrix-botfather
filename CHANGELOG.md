@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `--check-config` checks the settings and prints who may use the bot, without starting it.
+
+### Changed
+
+- An unknown command-line option stops the start.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

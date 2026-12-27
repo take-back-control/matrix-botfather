@@ -33,6 +33,11 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_secs(8);
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--check-config") => return check_config(),
+        Some(other) => anyhow::bail!("unknown option {other}; the only one is --check-config"),
+    }
     init_tracing();
     metrics::init();
 
@@ -78,6 +83,29 @@ async fn main() -> Result<()> {
 
     // The OTLP batch exporter flushes best-effort on drop; opentelemetry 0.32
     // has no global shutdown hook (the provider handle owns shutdown).
+    Ok(())
+}
+
+/// Reads all settings, prints what they lead to and exits. Contacts nobody.
+#[allow(clippy::print_stdout)]
+fn check_config() -> Result<()> {
+    let cfg = Config::from_env()?;
+    for id in &cfg.allowlist {
+        anyhow::ensure!(
+            id.starts_with('@') && id.contains(':'),
+            "BOTFATHER_ALLOWLIST: {id} is not a full Matrix ID such as @alice:example.org"
+        );
+    }
+    println!("Settings are valid.");
+    println!("Bot:         {}", cfg.session.mxid);
+    println!("Homeserver:  {}", cfg.homeserver_url);
+    println!("Accounts:    {}", cfg.mas_issuer);
+    println!("Store:       {}", cfg.store.root.display());
+    if cfg.allowlist.is_empty() {
+        println!("Commands:    nobody, BOTFATHER_ALLOWLIST is empty");
+    } else {
+        println!("Commands:    {}", cfg.allowlist.join(", "));
+    }
     Ok(())
 }
 

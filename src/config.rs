@@ -355,4 +355,27 @@ mod tests {
         assert!(!dbg.contains("admin_secret"), "admin secret leaked: {dbg}");
         assert!(dbg.contains("<redacted>"));
     }
+
+    /// Every setting the code reads is in the README's table.
+    #[test]
+    fn every_setting_is_documented() {
+        let readme = include_str!("../README.md");
+        for source in [
+            include_str!("config.rs"),
+            include_str!("main.rs"),
+            include_str!("telemetry.rs"),
+        ] {
+            for name in source
+                .split('"')
+                .filter(|text| text.starts_with("BOTFATHER_") || text.starts_with("OTEL_"))
+                .filter(|text| {
+                    text.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                })
+                .filter(|text| !text.ends_with('_'))
+            {
+                assert!(readme.contains(&format!("| `{name}` |")), "{name}");
+            }
+        }
+    }
 }
