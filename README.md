@@ -37,10 +37,11 @@ and botfather asks for an encrypted direct message.
 ## Quick start
 
 ```sh
-docker run --rm -p 8080:8080 --env-file .env -v botfather-store:/data ghcr.io/take-back-control/matrix-botfather:latest
+docker run --rm --platform linux/amd64 -p 8080:8080 --env-file .env -v botfather-store:/data ghcr.io/take-back-control/matrix-botfather:latest
 ```
 
 [`.env.example`](.env.example) lists every variable; copy it to `.env` and fill it in first.
+The image is `linux/amd64` only. On an ARM machine, such as an Apple silicon Mac, Docker has to emulate it.
 
 Before the first start:
 
@@ -125,7 +126,7 @@ and logs an error.
 To check your settings without starting the bot:
 
 ```sh
-docker run --rm --env-file .env ghcr.io/take-back-control/matrix-botfather:latest --check-config
+docker run --rm --platform linux/amd64 --env-file .env ghcr.io/take-back-control/matrix-botfather:latest --check-config
 ```
 
 ## Security
